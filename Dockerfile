@@ -10,7 +10,7 @@ ENV PYTHONUNBUFFERED=1 \
     HF_HOME=/runpod-volume/huggingface-cache
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git && \
+    git ffmpeg && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -81,6 +81,7 @@ RUN python -m pip install --no-cache-dir --timeout 180 --retries 5 \
 
 # Application code
 COPY src/ src/
+COPY webapp/ webapp/
 
 # Our own ComfyUI custom node (opt-in per request via `attention`, see
 # src/workflow.py). Pure Python on ComfyUI's own modules — nothing to pip
@@ -121,4 +122,4 @@ print(f'All imports OK (tag={MODEL_TAG} model={model_tag()} repo={HF_REPO} comfy
 # mapping, not a switch.
 EXPOSE 8000
 
-CMD ["python", "-u", "src/handler.py"]
+CMD ["sh", "-c", "exec python -u ${WORKER_ENTRY:-src/handler.py}"]
