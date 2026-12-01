@@ -73,9 +73,10 @@ def make_thumb(video: str, out_jpg: str, info: dict) -> None:
 
 def make_last_frame(video: str, out_png: str, info: dict) -> None:
     last = info["frames"] - 1
+    # -fps_mode は ffmpeg 5.1 以降。イメージ(Ubuntu 22.04)の ffmpeg は 4.4 なので、両方で通る -vsync を使う
     _run([
         "ffmpeg", "-v", "error", "-y", "-i", video,
-        "-vf", f"select=eq(n\\,{last})", "-fps_mode", "vfr", "-frames:v", "1", out_png,
+        "-vf", f"select=eq(n\\,{last})", "-vsync", "vfr", "-frames:v", "1", out_png,
     ])
 
 
