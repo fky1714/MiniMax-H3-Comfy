@@ -35,7 +35,8 @@ DOWNLOAD_TIMEOUT_S = 20
 UPLOAD_TIMEOUT_S = 120
 UPLOAD_ATTEMPTS = 3
 
-TYPES = ("t2v", "i2v", "image")
+TYPES = ("t2v", "i2v", "r2v", "image")
+MAX_REF_IMAGES = 9  # MiniMaxH3ReferenceToVideo の参照画像の上限
 RESOLUTIONS = ("480p", "768p")
 ASPECTS = ("9:16", "16:9", "1:1")
 DURATIONS = (5, 10)
@@ -109,8 +110,20 @@ def validate(inp) -> dict:
             raise JobError("invalid_input", f"duration_s must be one of {DURATIONS}")
 
     input_image_url = None
+    last_image_url = None
     if job_type == "i2v":
         input_image_url = _check_url(inp.get("input_image_url"), "input_image_url")
+        # 終端フレーム(任意)。指定すると、入力画像から始まりこの画像で終わる動画になる
+        if inp.get("last_image_url") is not None:
+            last_image_url = _check_url(inp.get("last_image_url"), "last_image_url")
+
+    # 参照画像から作る(R2V)。プロンプトでは並び順に <Picture 1> 〜 <Picture 9> で指す
+    ref_image_urls: list[str] = []
+    if job_type == "r2v":
+        refs = inp.get("ref_image_urls")
+        if not isinstance(refs, list) or not 1 <= len(refs) <= MAX_REF_IMAGES:
+            raise JobError("invalid_input", f"ref_image_urls must be a list of 1 to {MAX_REF_IMAGES} URLs")
+        ref_image_urls = [_check_url(u, f"ref_image_urls[{i}]") for i, u in enumerate(refs)]
 
     output = inp.get("output")
     if not isinstance(output, dict):
@@ -129,6 +142,10 @@ def validate(inp) -> dict:
         "seed": seed,
         "input_image_url": input_image_url,
         "input_image_path": None,
+        "last_image_url": last_image_url,
+        "last_image_path": None,
+        "ref_image_urls": ref_image_urls,
+        "ref_image_paths": [],
         "output": urls,
     }
 
@@ -150,7 +167,7 @@ def _sniff_ext(head: bytes) -> str | None:
     return None
 
 
-def download_input_image(url: str, workdir: str) -> str:
+def download_input_image(url: str, workdir: str, name: str = "input") -> str:
     try:
         with requests.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT_S) as r:
             if r.status_code != 200:
@@ -165,7 +182,7 @@ def download_input_image(url: str, workdir: str) -> str:
     ext = _sniff_ext(bytes(data[:16]))
     if ext is None:
         raise JobError("input_fetch_failed", "input image is not PNG/JPEG/WebP")
-    path = os.path.join(workdir, f"input{ext}")
+    path = os.path.join(workdir, f"{name}{ext}")
     with open(path, "wb") as f:
         f.write(data)
     return path
@@ -198,6 +215,10 @@ def put_file(url: str, path: str, content_type: str) -> None:
 def _run(job: dict, generate: Callable[[dict, str], str], workdir: str) -> dict:
     if job["type"] == "i2v":
         job["input_image_path"] = download_input_image(job["input_image_url"], workdir)
+        if job.get("last_image_url"):
+            job["last_image_path"] = download_input_image(job["last_image_url"], workdir, "last")
+    if job["type"] == "r2v":
+        job["ref_image_paths"] = [download_input_image(u, workdir, f"ref{i}") for i, u in enumerate(job["ref_image_urls"])]
 
     try:
         out_path = generate(job, workdir)
