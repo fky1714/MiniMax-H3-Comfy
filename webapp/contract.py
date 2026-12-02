@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
 import time
 from typing import Callable
 from urllib.parse import urlparse
@@ -51,6 +52,7 @@ VIDEO_OUTPUTS = ("video_put_url", "thumb_put_url", "last_frame_put_url", "sheet_
 IMAGE_OUTPUTS = ("image_put_url", "thumb_put_url")
 
 _first_job = True
+_first_job_lock = threading.Lock()  # ジョブを同時に2件受けるので、1件目の判定を取り合わない
 
 
 class JobError(Exception):
@@ -245,7 +247,8 @@ def _run(job: dict, generate: Callable[[dict, str], str], workdir: str) -> dict:
 def run_job(inp, generate: Callable[[dict, str], str]) -> dict:
     """Runpod の input を受け取り、Runpod の output を返す。例外は投げない。"""
     global _first_job
-    cold_start, _first_job = _first_job, False
+    with _first_job_lock:
+        cold_start, _first_job = _first_job, False
     started = time.monotonic()
     job_id = inp.get("job_id") if isinstance(inp, dict) else None
 

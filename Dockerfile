@@ -87,6 +87,9 @@ COPY webapp/ webapp/
 # src/workflow.py). Pure Python on ComfyUI's own modules — nothing to pip
 # install; ComfyUI picks it up from custom_nodes/ at startup.
 COPY comfy_nodes/attention_backend ${COMFY_DIR}/custom_nodes/attention_backend
+# SaveVideoAsync (src/config.py ASYNC_SAVE): SaveVideo's encode on a
+# background thread so a batch's next prompt can sample meanwhile.
+COPY comfy_nodes/save_video_async ${COMFY_DIR}/custom_nodes/save_video_async
 
 # Verify imports at build time. handler.py is excluded — importing it starts
 # the ComfyUI subprocess and blocks on model linking. Everything else is
@@ -98,6 +101,8 @@ from src.validator import validate_input; \
 from src.workflow import build_workflow, build_r2v_workflow, frame_length, OUTPUT_NODE_ID; \
 from src.comfy_client import ComfyClient, ComfyError; \
 from src.model_link import link_model_cache, ModelLinkError; \
+from src.prefetch import start as prefetch_start, model_files; \
+from src.config import comfy_cli_args; assert '--fast-disk' in comfy_cli_args() and '--disable-api-nodes' in comfy_cli_args(), comfy_cli_args(); \
 from src.image import fetch_image, fetch_last_image, fetch_ref_images, preprocess_image; \
 from src.storage import upload_video; \
 from src.errors import format_error; \
@@ -107,11 +112,14 @@ assert frame_length(5, 24) == 124, frame_length(5, 24); \
 wf = build_workflow(prompt='a cat', width=960, height=544, seconds=5, seed=1); \
 assert OUTPUT_NODE_ID in wf, wf.keys(); \
 assert 'attention' not in wf, wf.keys(); \
+assert wf['save_video']['class_type'] == 'SaveVideo', wf['save_video']; \
+wf = build_workflow(prompt='a cat', width=960, height=544, seconds=5, seed=1, async_save=True); \
+assert wf['save_video']['class_type'] == 'SaveVideoAsync', wf['save_video']; \
 wf = build_workflow(prompt='a cat', width=960, height=544, seconds=5, seed=1, attention='sage'); \
 assert wf['attention']['inputs']['backend'] == 'sage', wf['attention']; \
 wf = build_workflow(prompt='a cat', width=960, height=544, seconds=5, seed=1, video_vae='int8'); \
 assert wf['vae_loader_video']['inputs']['vae_name'].endswith('int8_convrot.safetensors'), wf['vae_loader_video']; \
-import os; assert all(os.path.isfile(os.path.join(COMFY_DIR, 'custom_nodes', n, '__init__.py')) for n in ('attention_backend',)); \
+import os; assert all(os.path.isfile(os.path.join(COMFY_DIR, 'custom_nodes', n, '__init__.py')) for n in ('attention_backend', 'save_video_async')); \
 wf = build_r2v_workflow(prompt='<Picture 1>', width=768, height=1344, seconds=5, seed=1, ref_image_names=['r.png']); \
 assert wf['h3']['class_type'] == 'MiniMaxH3ReferenceToVideo', wf['h3']; \
 print(f'All imports OK (tag={MODEL_TAG} model={model_tag()} repo={HF_REPO} comfy_dir={COMFY_DIR})')"

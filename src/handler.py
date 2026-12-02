@@ -25,14 +25,15 @@ import tempfile
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 import runpod
 
-from src import config, watchdog
+from src import config, prefetch, watchdog
 from src.comfy_client import ComfyClient, ComfyError, new_client_id
 from src.errors import InferenceError, ValidationError, format_error
 from src.image import fetch_image, fetch_last_image, fetch_ref_images, preprocess_image
-from src.model_link import ModelLinkError, link_model_cache
+from src.model_link import SUBDIRS, ModelLinkError, link_model_cache
 from src.storage import upload_video
 from src.validator import validate_input
 from src.workflow import OUTPUT_NODE_ID, VAE_VIDEO_FILES, build_r2v_workflow, build_workflow
@@ -61,17 +62,18 @@ def _boot_comfy_bg() -> None:
         logger.info("Linking Model Cache snapshot into ComfyUI models/...")
         snapshot_root = link_model_cache(os.path.join(config.COMFY_DIR, "models"))
         logger.info("Model weights linked from %s", snapshot_root)
+        if config.PREFETCH_MODELS:
+            # Runs alongside ComfyUI's boot; see src/prefetch.py.
+            prefetch.start(snapshot_root, SUBDIRS, config.PREFETCH_THREADS)
 
         logger.info("Starting ComfyUI subprocess in %s", config.COMFY_DIR)
         comfy_args = [
             sys.executable, "main.py",
             "--listen", config.COMFY_HOST,
             "--port", str(config.COMFY_PORT),
+            *config.comfy_cli_args(),
         ]
-        if config.COMFY_DISABLE_PINNED_MEMORY:
-            comfy_args.append("--disable-pinned-memory")
-        if config.COMFY_DISABLE_COMPILER:
-            comfy_args.append("--disable-comfy-compiler")
+        logger.info("ComfyUI args: %s", comfy_args[2:])
         _comfy_process = subprocess.Popen(
             comfy_args,
             cwd=config.COMFY_DIR,
@@ -164,6 +166,15 @@ def _prepare_ref_images(params, job_id: str) -> list[str]:
 # -- Single job ────────────────────────────────────────────────────────────────
 
 def _run_job(job_id: str, params: dict) -> dict:
+    return _start_job(job_id, params)()
+
+
+def _start_job(job_id: str, params: dict):
+    """Run one item's GPU part (preprocess, queue, wait for ComfyUI) and
+    return a callable that finishes it (wait for the mp4, upload, build the
+    result). With ASYNC_SAVE the prompt completes as soon as the mp4 encode
+    has started, so a batch can queue the next item's sampling while this
+    callable runs on another thread (see handler())."""
     timings = {}
     is_r2v = params["mode"] == "r2v"
 
@@ -199,6 +210,7 @@ def _run_job(job_id: str, params: dict) -> dict:
         attention=config.ATTENTION_BACKENDS[params["attention"]],
         video_vae=params["video_vae"],
         filename_prefix=f"minimax_h3/{job_id}",
+        async_save=config.ASYNC_SAVE,
     )
     if is_r2v:
         workflow = build_r2v_workflow(
@@ -221,15 +233,35 @@ def _run_job(job_id: str, params: dict) -> dict:
     try:
         prompt_id = _client.queue(workflow, client_id)
         _client.wait_for_completion(prompt_id, client_id, config.COMFY_INFERENCE_TIMEOUT_S)
-        video_bytes = _client.fetch_output(prompt_id, OUTPUT_NODE_ID)
+        video_bytes = None if config.ASYNC_SAVE else _client.fetch_output(prompt_id, OUTPUT_NODE_ID)
     except ComfyError as e:
         raise InferenceError(str(e))
     timings["inference_s"] = round(time.perf_counter() - t0, 3)
 
+    def finish() -> dict:
+        return _finish_job(job_id, params, workflow, seed, prompt_id, video_bytes, timings,
+                           ref_names if is_r2v else None)
+
+    return finish
+
+
+def _finish_job(job_id, params, workflow, seed, prompt_id, video_bytes, timings, ref_names) -> dict:
+    is_r2v = params["mode"] == "r2v"
     t0 = time.perf_counter()
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
-        f.write(video_bytes)
-        mp4_path = f.name
+    if video_bytes is None:
+        try:
+            mp4_path = _client.wait_output_file(
+                prompt_id, OUTPUT_NODE_ID, os.path.join(config.COMFY_DIR, "output"), config.ASYNC_SAVE_TIMEOUT_S,
+            )
+        except ComfyError as e:
+            raise InferenceError(str(e))
+        timings["save_wait_s"] = round(time.perf_counter() - t0, 3)
+    else:
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+            f.write(video_bytes)
+            mp4_path = f.name
+
+    t0 = time.perf_counter()
     try:
         out_cfg = params["output"]
         video_url = upload_video(
@@ -320,16 +352,29 @@ def handler(job: dict) -> dict:
                     "error": f"batch exceeds max size ({config.MAX_BATCH_SIZE}).",
                 }
             shared_defaults = {k: v for k, v in inp.items() if k != "batch"}
-            results = []
-            for i, item in enumerate(batch_items):
-                merged = {**shared_defaults, **item}
-                item_id = f"{job_id}_b{i}"
-                try:
-                    params = validate_input(merged)
-                    results.append(_run_job(item_id, params))
-                except Exception as e:
-                    logger.exception("Batch item %d failed: %s", i, e)
-                    results.append(format_error(e))
+            # Item i's GPU part runs here; its finish (wait for the async
+            # mp4, upload) runs on the pool while item i+1 samples.
+            pending = []
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="finish") as pool:
+                for i, item in enumerate(batch_items):
+                    merged = {**shared_defaults, **item}
+                    item_id = f"{job_id}_b{i}"
+                    try:
+                        params = validate_input(merged)
+                        pending.append(pool.submit(_start_job(item_id, params)))
+                    except Exception as e:
+                        logger.exception("Batch item %d failed: %s", i, e)
+                        pending.append(e)
+                results = []
+                for i, p in enumerate(pending):
+                    if isinstance(p, Exception):
+                        results.append(format_error(p))
+                        continue
+                    try:
+                        results.append(p.result())
+                    except Exception as e:
+                        logger.exception("Batch item %d failed: %s", i, e)
+                        results.append(format_error(e))
             result = {
                 "status": "completed",
                 "results": results,

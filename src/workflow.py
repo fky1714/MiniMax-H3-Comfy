@@ -202,6 +202,7 @@ def _sampling_and_output(
     mute: bool,
     filename_prefix: str,
     attention: str | None = None,
+    async_save: bool = False,
 ) -> dict:
     """Sampler chain + decode + mux, identical for fl2va and ref2va: both
     conditioning nodes output [positive, LATENT] and the official templates
@@ -276,8 +277,10 @@ def _sampling_and_output(
         }
         create_video_inputs["audio"] = ["vae_decode_audio", 0]
     nodes["create_video"] = {"class_type": "CreateVideo", "inputs": create_video_inputs}
+    # async_save: comfy_nodes/save_video_async — same encode, on a background
+    # thread, so the next queued prompt can start sampling meanwhile.
     nodes["save_video"] = {
-        "class_type": "SaveVideo",
+        "class_type": "SaveVideoAsync" if async_save else "SaveVideo",
         "inputs": {
             "video": ["create_video", 0],
             "filename_prefix": filename_prefix,
@@ -301,6 +304,7 @@ def build_workflow(
     filename_prefix: str = "minimax_h3/output",
     attention: str | None = None,
     video_vae: str = "fp16",
+    async_save: bool = False,
 ) -> dict:
     """Build the ComfyUI API-format prompt dict for one T2V/I2V job.
 
@@ -350,7 +354,7 @@ def build_workflow(
 
     return _sampling_and_output(
         nodes, model_ref, "h3", seed, steps, "simple", mute, filename_prefix,
-        attention,
+        attention, async_save,
     )
 
 
@@ -383,6 +387,7 @@ def build_r2v_workflow(
     filename_prefix: str = "minimax_h3/output",
     attention: str | None = None,
     video_vae: str = "fp16",
+    async_save: bool = False,
 ) -> dict:
     """Build the ComfyUI API-format prompt dict for one Reference-to-Video job.
 
@@ -430,7 +435,7 @@ def build_r2v_workflow(
 
     return _sampling_and_output(
         nodes, model_ref, "h3", seed, steps, scheduler, mute, filename_prefix,
-        attention,
+        attention, async_save,
     )
 
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -49,17 +50,18 @@ def _boot() -> None:
     """既存 src/handler.py の _boot_comfy_bg と同じ。"""
     global _boot_error, _process, _client
     try:
-        from src import config
+        from src import config, prefetch
         from src.comfy_client import ComfyClient
-        from src.model_link import link_model_cache
+        from src.model_link import SUBDIRS, link_model_cache
 
         _client = ComfyClient(host=config.COMFY_HOST, port=config.COMFY_PORT)
-        link_model_cache(os.path.join(config.COMFY_DIR, "models"))
-        args = [sys.executable, "main.py", "--listen", config.COMFY_HOST, "--port", str(config.COMFY_PORT)]
-        if config.COMFY_DISABLE_PINNED_MEMORY:
-            args.append("--disable-pinned-memory")
-        if config.COMFY_DISABLE_COMPILER:
-            args.append("--disable-comfy-compiler")
+        snapshot_root = link_model_cache(os.path.join(config.COMFY_DIR, "models"))
+        if config.PREFETCH_MODELS:
+            # モデルファイルを並列に読んでページキャッシュに載せる。ComfyUI の起動(約8秒)と重なる
+            prefetch.start(snapshot_root, SUBDIRS, config.PREFETCH_THREADS)
+        # --fast-disk / --disable-api-nodes などは既存の src/config.py の設定に従う
+        args = [sys.executable, "main.py", "--listen", config.COMFY_HOST, "--port", str(config.COMFY_PORT),
+                *config.comfy_cli_args()]
         _process = subprocess.Popen(
             args, cwd=config.COMFY_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
@@ -147,14 +149,23 @@ def generate(job: dict, workdir: str) -> str:
         filename_prefix=f"minimax_h3/{job['job_id']}",
         attention=config.ATTENTION_BACKENDS[config.ATTENTION_DEFAULT],
         video_vae=video_vae,
+        async_save=config.ASYNC_SAVE,
     )
 
     client_id = new_client_id()
     prompt_id = _client.queue(workflow, client_id)
     _client.wait_for_completion(prompt_id, client_id, config.COMFY_INFERENCE_TIMEOUT_S)
-    video_bytes = _client.fetch_output(prompt_id, OUTPUT_NODE_ID)
 
     out_path = os.path.join(workdir, "output.mp4")
-    with open(out_path, "wb") as f:
-        f.write(video_bytes)
+    if config.ASYNC_SAVE:
+        # ComfyUI は mp4 の書き出しを裏のスレッドに回して次のプロンプトへ進む。
+        # 書き上がるのをここで待ち、ジョブの作業フォルダへ移す(ComfyUI の output/ に溜めない)
+        src_path = _client.wait_output_file(
+            prompt_id, OUTPUT_NODE_ID, os.path.join(config.COMFY_DIR, "output"), config.ASYNC_SAVE_TIMEOUT_S,
+        )
+        shutil.move(src_path, out_path)
+    else:
+        video_bytes = _client.fetch_output(prompt_id, OUTPUT_NODE_ID)
+        with open(out_path, "wb") as f:
+            f.write(video_bytes)
     return out_path

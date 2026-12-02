@@ -94,6 +94,12 @@ Model Cache は、Model 欄に入力した文字列そのままでキャッシ�
 | `MAX_BATCH_SIZE` | `4` | 1 ジョブの `batch` の最大件数 |
 | `COMFY_INFERENCE_TIMEOUT_S` | `600`（R2V は `1800`） | 1 本あたりの生成の上限秒数 |
 | `COMFY_DISABLE_COMPILER` | `0` | ComfyUI のモデルコンパイラを無効にする |
+| `PREFETCH_MODELS` | `1` | ComfyUI の起動と並行して、モデルファイルを並列に読んで OS のページキャッシュに載せる。載り切らない RAM のマシンでは自動で省く |
+| `PREFETCH_THREADS` | `16` | 先読みのスレッド数 |
+| `COMFY_FAST_DISK` | `1` | ComfyUI を `--fast-disk` で起動する |
+| `COMFY_DISABLE_API_NODES` | `1` | ComfyUI を `--disable-api-nodes` で起動する(有料 API ノードは使わない) |
+| `ASYNC_SAVE` | `1` | mp4 の書き出しを ComfyUI の裏のスレッドで行う(`SaveVideoAsync`)。`batch` では次の 1 本のサンプリングと重なる |
+| `ASYNC_SAVE_TIMEOUT_S` | `600` | 書き出しの完了を待つ上限秒数 |
 
 ## 速度とコストの目安
 
@@ -106,6 +112,8 @@ H100 での実測（ワーカーが温まった状態、768p・5 秒・8 ステ�
 | R2V（Turbo、参照画像 2 枚） | 約 72〜81 秒 |
 
 冷えた状態からの起動（ComfyUI の起動とモデルの読み込み）には、別に数分かかります。複数本を作るときは、ジョブを並列に投げずに 1 つのジョブの `batch` にまとめると、ワーカーが余分に起動しません。
+
+冷えた状態の読み込みは、2026-12-02 に計測用リポジトリ(GenBench)で詰めました。ComfyUI は重みを必要になった所から少しずつ読み(mmap)、Model Cache のディスクからは毎秒 1〜2 GB しか出ず、GPU がその間ほぼ止まっていました。同じディスクから 16 本並列に読むと毎秒約 27 GB 出るので、起動と並行してページキャッシュへ先読みし(`PREFETCH_MODELS`)、`--fast-disk` と併用すると、480p・5 秒・8 ステップのコールド 1 本のワーカー処理が 66.6 秒から 42.8 秒になりました(出力は同じ)。`--disable-dynamic-vram` と `--highvram` も速くなりますが、同じシードでも別の映像になるので使っていません。
 
 `steps` を 4 にすると時間は約 6 割になります。`attention` の `sage` / `ck_int8` は量子化 attention なので、画質と音声への影響は同じシードで比べてから使ってください。
 

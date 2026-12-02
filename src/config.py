@@ -54,6 +54,45 @@ COMFY_DISABLE_PINNED_MEMORY = _env_bool("COMFY_DISABLE_PINNED_MEMORY", "0")
 # worker's model patch (the attention override).
 COMFY_DISABLE_COMPILER = _env_bool("COMFY_DISABLE_COMPILER", "0")
 
+# --fast-disk: prefer disk-backed dynamic loading over unpinned RAM. With
+# PREFETCH_MODELS the "disk" is the page cache, and on an H100 cold start
+# (GenBench, 2026-12-02, 480p/5s/8 steps) prefetch + --fast-disk cut the
+# worker's time from 66.6 s to 42.8 s with an unchanged output.
+COMFY_FAST_DISK = _env_bool("COMFY_FAST_DISK", "1")
+# --disable-api-nodes: this worker never uses ComfyUI's paid API nodes, so
+# skip importing them at boot (~0.7 s in the same measurement, within noise).
+COMFY_DISABLE_API_NODES = _env_bool("COMFY_DISABLE_API_NODES", "1")
+
+
+def comfy_cli_args() -> list[str]:
+    """Extra ComfyUI flags from the env toggles above (both entry points use this)."""
+    args = []
+    if COMFY_DISABLE_PINNED_MEMORY:
+        args.append("--disable-pinned-memory")
+    if COMFY_DISABLE_COMPILER:
+        args.append("--disable-comfy-compiler")
+    if COMFY_FAST_DISK:
+        args.append("--fast-disk")
+    if COMFY_DISABLE_API_NODES:
+        args.append("--disable-api-nodes")
+    return args
+
+
+# Read every model file into the OS page cache with parallel threads while
+# ComfyUI boots (src/prefetch.py). ComfyUI's own mmap-based loading reads at
+# 1-2 GB/s on Runpod's Model Cache disk; 16 parallel readers pulled the
+# ~45 GB snapshot in ~1.7 s, well inside ComfyUI's ~8 s boot. Skipped
+# automatically when the files would not fit in available RAM.
+PREFETCH_MODELS = _env_bool("PREFETCH_MODELS", "1")
+PREFETCH_THREADS = int(os.getenv("PREFETCH_THREADS", "16"))
+
+# Save the mp4 on a background thread inside ComfyUI (comfy_nodes/
+# save_video_async) instead of SaveVideo, so ComfyUI can start the next
+# prompt's sampling while this one's video is still being encoded on the
+# CPU (~3 s at 480p/5s). The worker waits for the finished file itself.
+ASYNC_SAVE = _env_bool("ASYNC_SAVE", "1")
+ASYNC_SAVE_TIMEOUT_S = int(os.getenv("ASYNC_SAVE_TIMEOUT_S", "600"))
+
 # Whether to route through the unofficial 8-step Turbo LoRA baked into the
 # slim fork. Off would mean 20 NFE at the base checkpoint's own schedule —
 # unvalidated on this worker and

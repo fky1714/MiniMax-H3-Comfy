@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import uuid
 
@@ -184,6 +185,35 @@ class ComfyClient:
         r = requests.get(f"{self.base_url}/view", params=params, timeout=self.timeout_s)
         r.raise_for_status()
         return r.content
+
+
+    # -- Async save (comfy_nodes/save_video_async) ------------------------------
+
+    def wait_output_file(self, prompt_id: str, output_node_id: str, output_dir: str,
+                         timeout_s: float, poll_s: float = 0.1) -> str:
+        """For SaveVideoAsync: the prompt is done once encoding has *started*.
+        Look up the final filename in /history, then wait on disk (ComfyUI's
+        output dir is local to this container) until the encoder renames
+        its .partial.mp4 to it, or writes <final>.error. Returns the path."""
+        r = requests.get(f"{self.base_url}/history/{prompt_id}", timeout=self.timeout_s)
+        r.raise_for_status()
+        entry = r.json().get(prompt_id) or {}
+        outputs = (entry.get("outputs") or {}).get(output_node_id) or {}
+        files = outputs.get("images") or outputs.get("video") or outputs.get("videos") or []
+        if not files:
+            raise ComfyError(f"No outputs for node {output_node_id!r} in prompt {prompt_id}: {entry.get('outputs')}")
+        f = files[0]
+        path = os.path.join(output_dir, f.get("subfolder", ""), f["filename"])
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if os.path.exists(path + ".error"):
+                with open(path + ".error") as fh:
+                    raise ComfyError(f"async video save failed: {fh.read()[:500]}")
+            if os.path.exists(path):
+                return path
+            if time.monotonic() > deadline:
+                raise ComfyError(f"async video save did not finish within {timeout_s:.0f}s: {path}")
+            time.sleep(poll_s)
 
 
 def new_client_id() -> str:
