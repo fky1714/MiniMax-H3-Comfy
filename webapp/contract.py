@@ -37,7 +37,7 @@ UPLOAD_ATTEMPTS = 3
 
 TYPES = ("t2v", "i2v", "r2v", "image")
 MAX_REF_IMAGES = 9  # MiniMaxH3ReferenceToVideo の参照画像の上限
-RESOLUTIONS = ("480p", "768p")
+RESOLUTIONS = ("480p", "768p", "1080p")
 ASPECTS = ("9:16", "16:9", "1:1")
 DURATIONS = (5, 10)
 
@@ -119,7 +119,9 @@ def validate(inp) -> dict:
 
     # 参照画像から作る(R2V)。プロンプトでは並び順に <Picture 1> 〜 <Picture 9> で指す
     ref_image_urls: list[str] = []
-    if job_type == "r2v":
+    # 画像生成でも任意で受け取る(参照画像つきの生成・編集)。無ければ文章だけから作る
+    # R2V も参照なしを受け付ける(文章だけから作る)
+    if job_type in ("r2v", "image") and inp.get("ref_image_urls") is not None:
         refs = inp.get("ref_image_urls")
         if not isinstance(refs, list) or not 1 <= len(refs) <= MAX_REF_IMAGES:
             raise JobError("invalid_input", f"ref_image_urls must be a list of 1 to {MAX_REF_IMAGES} URLs")
@@ -217,7 +219,7 @@ def _run(job: dict, generate: Callable[[dict, str], str], workdir: str) -> dict:
         job["input_image_path"] = download_input_image(job["input_image_url"], workdir)
         if job.get("last_image_url"):
             job["last_image_path"] = download_input_image(job["last_image_url"], workdir, "last")
-    if job["type"] == "r2v":
+    if job["type"] in ("r2v", "image") and job["ref_image_urls"]:
         job["ref_image_paths"] = [download_input_image(u, workdir, f"ref{i}") for i, u in enumerate(job["ref_image_urls"])]
 
     try:
